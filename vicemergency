@@ -1,0 +1,132 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["beautifulsoup4", "rich", "pyyaml", "requests", "tabulate"]
+# ///
+import argparse
+import csv
+import gzip
+import io
+import json
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
+import yaml
+from bs4 import BeautifulSoup
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+from tabulate import tabulate
+
+URL = "https://emergency.vic.gov.au/public/textonly.html"
+FIELDS = ["Type", "Status", "Location", "Last Updated"]
+STYLES = {"txt": "plain", "markdown": "github", "html": "html",
+          "rst": "rst", "latex": "latex", "org": "orgtbl", "grid": "grid"}
+ALIASES = {"md": "markdown", "yml": "yaml", "ndjson": "jsonl", "tex": "latex"}
+FORMATS = set(STYLES) | set(ALIASES) | {"csv", "tsv", "json", "jsonl", "yaml", "xml"}
+
+
+def fetch():
+    response = requests.get(URL, timeout=20)
+    response.raise_for_status()
+    data = response.content
+    if data.startswith(b"\x1f\x8b"):
+        data = gzip.decompress(data)
+    return data.decode("utf-8")
+
+
+def parse(html, details):
+    soup = BeautifulSoup(html, "html.parser")
+    rows = []
+    tables = soup.select("table")
+    if not tables:
+        raise ValueError("No feed table found")
+    for table in tables:
+        if [th.get_text(strip=True) for th in table.select("thead th")] != FIELDS:
+            raise ValueError("Unexpected feed headers")
+        for tr in table.select("tbody tr"):
+            cells = tr.find_all("td")
+            if len(cells) != len(FIELDS):
+                raise ValueError("Unexpected feed row")
+            stamp = tr.select_one(".lastUpdated")
+            link = tr.select_one("a[href]")
+            extra = [stamp.get_text(strip=True) if stamp else "",
+                     urljoin(URL, link["href"]) if link else ""]
+            for hidden in tr.select(".hidden, [hidden], script, style"):
+                hidden.decompose()
+            values = [" ".join(cell.get_text(" ").split()) for cell in cells]
+            rows.append(values + extra if details else values)
+    return rows
+
+
+def render(fmt, fields, rows):
+    if fmt in STYLES:
+        if fmt == "markdown":
+            rows = [[v.replace("\\", "\\\\").replace("|", "\\|") for v in row] for row in rows]
+        return tabulate(rows, headers=fields, tablefmt=STYLES[fmt], disable_numparse=True) + "\n"
+    if fmt in ("csv", "tsv"):
+        out = io.StringIO(newline="")
+        writer = csv.writer(out, delimiter="," if fmt == "csv" else "\t")
+        writer.writerows([fields, *rows])
+        return out.getvalue()
+    keys = [name.lower().replace(" ", "_") for name in fields]
+    records = [dict(zip(keys, row)) for row in rows]
+    if fmt == "json":
+        return json.dumps(records, ensure_ascii=False, indent=2) + "\n"
+    if fmt == "jsonl":
+        return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+    if fmt == "yaml":
+        return yaml.safe_dump(records, allow_unicode=True, sort_keys=False)
+    root = ET.Element("vicemergency")
+    for record in records:
+        event = ET.SubElement(root, "event")
+        for key, value in record.items():
+            ET.SubElement(event, key).text = value
+    ET.indent(root)
+    return ET.tostring(root, encoding="unicode") + "\n"
+
+
+def display(fields, rows):
+    table = Table(title=f"VicEmergency • Incidents & Warnings ({len(rows)})",
+                  header_style="bold cyan", border_style="dim cyan", show_lines=True)
+    for field in fields:
+        table.add_column(field)
+    for row in rows:
+        style = "bold red" if row[0].startswith("Emergency Warning") else (
+            "bold yellow" if row[0].startswith("Watch and Act") else "bold")
+        table.add_row(Text(row[0], style=style), *map(Text, row[1:]))
+    Console().print(table)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Fetch VicEmergency incidents and warnings.")
+    parser.add_argument("-f", "--format", choices=sorted(FORMATS),
+                        help="Default txt, inferred from known output extensions")
+    parser.add_argument("-o", "--output", type=Path, help="Write to this file")
+    parser.add_argument("--details", action="store_true", help="Include epoch milliseconds and event URL")
+    parser.add_argument("--plain", action="store_true", help="Disable rich terminal tables")
+    args = parser.parse_args()
+    suffix = args.output.suffix[1:].lower() if args.output else ""
+    fmt = args.format or (suffix if suffix in FORMATS else "txt")
+    fields = FIELDS + (["Updated Ms", "URL"] if args.details else [])
+    try:
+        rows = parse(fetch(), args.details)
+        if fmt == "txt" and not args.output and sys.stdout.isatty() and not args.plain:
+            display(fields, rows)
+        else:
+            data = render(ALIASES.get(fmt, fmt), fields, rows)
+            if args.output:
+                args.output.write_text(data, encoding="utf-8", newline="")
+            else:
+                sys.stdout.write(data)
+    except BrokenPipeError:
+        return
+    except (OSError, ValueError, EOFError) as exc:
+        parser.exit(1, f"vicemergency: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
