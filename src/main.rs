@@ -3,11 +3,15 @@ use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind};
 
 use vicemergency::display::display;
 use vicemergency::feed::{DETAIL_FIELDS, FIELDS, SortOrder, load_feed};
 use vicemergency::render::{Format, render};
+
+mod area;
+mod interactive;
+use area::Area;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum FormatArg {
@@ -63,6 +67,22 @@ fn parse_non_negative_minutes(raw: &str) -> Result<u64, String> {
 #[derive(Debug, Parser)]
 #[command(about = "Fetch VicEmergency incidents and warnings.")]
 struct Cli {
+    /// Prompt for search, sorting and output options
+    #[arg(short, long)]
+    interactive: bool,
+
+    /// Show matching entries and alert on stderr (case-insensitive, fuzzy by default)
+    #[arg(short, long, visible_alias = "suburb", value_name = "NAME")]
+    area: Option<String>,
+
+    /// Match the area as a literal substring
+    #[arg(long, conflicts_with = "regex")]
+    literal: bool,
+
+    /// Interpret the area as a regular expression
+    #[arg(long)]
+    regex: bool,
+
     /// Default txt, inferred from known output extensions
     #[arg(short = 'f', long = "format", value_enum)]
     format: Option<FormatArg>,
@@ -83,11 +103,10 @@ struct Cli {
     #[arg(
         long = "cache-minutes",
         value_name = "N",
-        default_value = "10",
-        allow_hyphen_values = true,
+        allow_negative_numbers = true,
         value_parser = parse_non_negative_minutes
     )]
-    cache_minutes: u64,
+    cache_minutes: Option<u64>,
 
     /// Fetch now and update the cache
     #[arg(long)]
@@ -125,8 +144,21 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         fields.extend_from_slice(&DETAIL_FIELDS);
     }
 
+    let area = cli.area.as_deref().map(|name| {
+        Area::new(name, cli.literal, cli.regex)
+            .unwrap_or_else(|err| Cli::command().error(ErrorKind::ValueValidation, err).exit())
+    });
     let sort = SortOrder::from_flags(cli.sort_time, cli.reverse);
-    let rows = load_feed(cli.details, sort, cli.cache_minutes, cli.refresh)?;
+    let mut rows = load_feed(
+        cli.details,
+        sort,
+        cli.cache_minutes.unwrap_or(10),
+        cli.refresh,
+    )?;
+    if let Some(area) = area {
+        let alert = area.filter(&mut rows);
+        let _ = writeln!(io::stderr(), "{alert}");
+    }
 
     if fmt == Format::Txt && cli.output.is_none() && io::stdout().is_terminal() && !cli.plain {
         if let Err(err) = display(&fields, &rows)
@@ -154,8 +186,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
+    match interactive::parse().and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(io::stderr(), "vicemergency: {err}");

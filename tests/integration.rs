@@ -485,3 +485,144 @@ fn cli_sort_time_and_reverse_flags() {
         vec!["Oldest", "Middle A", "Middle B", "Newest", "No Time"]
     );
 }
+
+#[test]
+fn cli_area_collects_mentions_and_keeps_exports_clean() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("vicemergency/feed.html");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    let html = SORT_HTML
+        .replace("Loc 1", "Near NORTH-MELBOURNE, Carlton")
+        .replace("No Time", "Advice for North Melbourne")
+        .replace("Loc 3", "North Melbuorne")
+        .replace("Loc 4", "North Melbourneside")
+        .replace("Oldest", "North Melbourne")
+        .replace("Loc 5", "North Melbourne");
+    fs::write(cache, html).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vicemergency"))
+            .env("XDG_CACHE_HOME", dir.path())
+            .args(["-t", "--details", "-f", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        (rows, String::from_utf8(out.stderr).unwrap())
+    };
+
+    let (rows, alert) = run(&["--area", "north Melbourne"]);
+    assert!(alert.contains("ALERT: 4 matches"));
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["location"], "North Melbuorne");
+    assert_eq!(rows[1]["type"], "Middle A");
+    assert_eq!(rows[2]["type"], "North Melbourne");
+    assert_eq!(rows[3]["type"], "Advice for North Melbourne");
+
+    assert!(alert.contains("Possible fuzzy matches: 1"));
+
+    let (rows, alert) = run(&["--suburb", "north-melbourne", "--literal"]);
+    assert_eq!(rows.len(), 1);
+    assert!(alert.contains("ALERT: 1 match "));
+    assert!(run(&["-a", "north.melbourne", "--literal"]).0.is_empty());
+
+    let (rows, _) = run(&["-a", r"\bnorth[ -]melbourne\b", "--regex"]);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["type"], "Middle A");
+
+    for query in ["Lot", "unknown", "3000"] {
+        let (rows, alert) = run(&["-a", query]);
+        assert!(rows.is_empty());
+        assert!(alert.contains("No matches"));
+    }
+}
+
+#[test]
+fn cli_rejects_invalid_area_options() {
+    for args in [
+        vec!["--literal"],
+        vec!["--regex"],
+        vec!["-a", "[", "--regex"],
+        vec!["-a", "Vic", "--literal", "--regex"],
+        vec!["--area", "  "],
+        vec!["-a", "!!!"],
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_vicemergency"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn interactive_defaults_and_search_keep_prompts_off_stdout() {
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("vicemergency/feed.html");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(cache, SORT_HTML).unwrap();
+    let run = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vicemergency"))
+            .env("XDG_CACHE_HOME", dir.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let defaults = run(&[], "");
+    assert!(defaults.status.success());
+    assert!(defaults.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&defaults.stdout).contains("Middle A"));
+    let guided = run(&["--interactive"], "\n\n\n\n\n");
+    assert!(guided.status.success());
+    assert_eq!(guided.stdout, defaults.stdout);
+
+    let search = run(&["-i"], "[\nregex\nloc [13]\nnewest\ny\n\nbad\njson\n");
+    assert!(search.status.success());
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["type"], "Newest");
+    assert!(rows[0].get("url").is_some());
+    let prompts = String::from_utf8(search.stderr).unwrap();
+    assert!(prompts.contains("invalid variant"));
+    assert!(prompts.contains("ALERT: 2 matches"));
+
+    let path = dir.path().join("events.json");
+    let partial = run(
+        &[
+            "-i",
+            "-t",
+            "--details",
+            "--literal",
+            "-a",
+            "--cache-minutes",
+            "-o",
+            "-f",
+        ],
+        &format!("Loc 2\n-1\n10\n{}\n\n", path.display()),
+    );
+    assert!(partial.status.success());
+    assert!(partial.stdout.is_empty());
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["type"], "No Time");
+
+    assert_eq!(run(&["--area"], "").status.code(), Some(2));
+    assert_eq!(run(&["-i", "--bogus"], "").status.code(), Some(2));
+    assert_eq!(run(&["-i"], "").status.code(), Some(1));
+}
