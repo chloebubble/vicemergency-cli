@@ -8,7 +8,10 @@ import csv
 import gzip
 import io
 import json
+import os
 import sys
+import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import urljoin
@@ -101,6 +104,37 @@ def display(fields, rows):
     Console().print(table)
 
 
+def load_feed(details, minutes, refresh):
+    if minutes == 0:
+        return parse(fetch(), details)
+
+    root = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    cache = Path(root) / "vicemergency" / "feed.html"
+    if not refresh:
+        try:
+            with cache.open(encoding="utf-8") as source:
+                age = time.time() - os.fstat(source.fileno()).st_mtime
+                if 0 <= age < minutes * 60:
+                    rows = parse(source.read(), details)
+                    if sys.stderr.isatty():
+                        print(f"Cached feed · {int(age)}s old · --refresh for live data", file=sys.stderr)
+                    return rows
+        except (OSError, ValueError):
+            pass  # Missing or unreadable cache. Fetch a fresh copy.
+
+    html = fetch()
+    rows = parse(html, details)
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache.parent) as directory:
+            temp = Path(directory) / cache.name
+            temp.write_text(html, encoding="utf-8")
+            temp.replace(cache)
+    except OSError as exc:
+        print(f"Could not cache feed: {exc}", file=sys.stderr)
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description="Fetch VicEmergency incidents and warnings.")
     parser.add_argument("-f", "--format", choices=sorted(FORMATS),
@@ -108,12 +142,17 @@ def main():
     parser.add_argument("-o", "--output", type=Path, help="Write to this file")
     parser.add_argument("--details", action="store_true", help="Include epoch milliseconds and event URL")
     parser.add_argument("--plain", action="store_true", help="Disable rich terminal tables")
+    parser.add_argument("--cache-minutes", type=int, default=10, metavar="N",
+                        help="Reuse the feed for N minutes (default 10, 0 disables caching)")
+    parser.add_argument("--refresh", action="store_true", help="Fetch now and update the cache")
     args = parser.parse_args()
+    if args.cache_minutes < 0:
+        parser.error("--cache-minutes must be non-negative")
     suffix = args.output.suffix[1:].lower() if args.output else ""
     fmt = args.format or (suffix if suffix in FORMATS else "txt")
     fields = FIELDS + (["Updated Ms", "URL"] if args.details else [])
     try:
-        rows = parse(fetch(), args.details)
+        rows = load_feed(args.details, args.cache_minutes, args.refresh)
         if fmt == "txt" and not args.output and sys.stdout.isatty() and not args.plain:
             display(fields, rows)
         else:
