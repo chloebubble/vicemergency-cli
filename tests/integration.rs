@@ -7,7 +7,8 @@ use flate2::write::GzEncoder;
 
 use vicemergency::display::format_table;
 use vicemergency::feed::{
-    CacheOptions, DETAIL_FIELDS, FIELDS, FeedError, decode_feed_bytes, load_feed_with, parse,
+    CacheOptions, DETAIL_FIELDS, FIELDS, FeedError, SortOrder, decode_feed_bytes, load_feed_with,
+    parse, parse_sorted,
 };
 use vicemergency::render::{Format, render};
 
@@ -113,7 +114,7 @@ fn cache_hit_miss_refresh_and_disabled() {
         now: SystemTime::now(),
         stderr_is_tty: true,
     };
-    let rows = load_feed_with(false, &opts, &mut stderr, || {
+    let rows = load_feed_with(false, SortOrder::Feed, &opts, &mut stderr, || {
         fetches += 1;
         Ok(SAMPLE_HTML.to_string())
     })
@@ -132,7 +133,7 @@ fn cache_hit_miss_refresh_and_disabled() {
         now: SystemTime::now() + Duration::from_secs(42),
         stderr_is_tty: true,
     };
-    let rows = load_feed_with(false, &opts, &mut stderr, || {
+    let rows = load_feed_with(false, SortOrder::Feed, &opts, &mut stderr, || {
         fetches += 1;
         Ok(SAMPLE_HTML.to_string())
     })
@@ -152,7 +153,7 @@ fn cache_hit_miss_refresh_and_disabled() {
         now: SystemTime::now() + Duration::from_secs(10),
         stderr_is_tty: false,
     };
-    let _ = load_feed_with(false, &opts, &mut stderr, || {
+    let _ = load_feed_with(false, SortOrder::Feed, &opts, &mut stderr, || {
         fetches += 1;
         Ok(SAMPLE_HTML.to_string())
     })
@@ -169,7 +170,7 @@ fn cache_hit_miss_refresh_and_disabled() {
         now: SystemTime::now() + Duration::from_secs(5),
         stderr_is_tty: true,
     };
-    let _ = load_feed_with(false, &opts, &mut stderr, || {
+    let _ = load_feed_with(false, SortOrder::Feed, &opts, &mut stderr, || {
         fetches += 1;
         Ok(SAMPLE_HTML.to_string())
     })
@@ -185,7 +186,7 @@ fn cache_hit_miss_refresh_and_disabled() {
         now: SystemTime::now() + Duration::from_secs(601),
         stderr_is_tty: true,
     };
-    let _ = load_feed_with(false, &opts, &mut stderr, || {
+    let _ = load_feed_with(false, SortOrder::Feed, &opts, &mut stderr, || {
         fetches += 1;
         Ok(SAMPLE_HTML.to_string())
     })
@@ -201,7 +202,7 @@ fn cache_hit_miss_refresh_and_disabled() {
         now: SystemTime::now() - Duration::from_secs(60),
         stderr_is_tty: true,
     };
-    let _ = load_feed_with(false, &opts, &mut stderr, || {
+    let _ = load_feed_with(false, SortOrder::Feed, &opts, &mut stderr, || {
         fetches += 1;
         Ok(SAMPLE_HTML.to_string())
     })
@@ -218,7 +219,7 @@ fn cache_hit_miss_refresh_and_disabled() {
         now: SystemTime::now(),
         stderr_is_tty: true,
     };
-    let _ = load_feed_with(false, &opts, &mut stderr, || {
+    let _ = load_feed_with(false, SortOrder::Feed, &opts, &mut stderr, || {
         fetches += 1;
         Ok(SAMPLE_HTML.to_string())
     })
@@ -242,7 +243,10 @@ fn corrupt_cache_falls_back_and_invalid_live_feed_is_not_cached() {
         now: SystemTime::now() + Duration::from_secs(1),
         stderr_is_tty: true,
     };
-    let rows = load_feed_with(false, &opts, &mut stderr, || Ok(SAMPLE_HTML.to_string())).unwrap();
+    let rows = load_feed_with(false, SortOrder::Feed, &opts, &mut stderr, || {
+        Ok(SAMPLE_HTML.to_string())
+    })
+    .unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(fs::read_to_string(&cache).unwrap(), SAMPLE_HTML);
 
@@ -254,7 +258,7 @@ fn corrupt_cache_falls_back_and_invalid_live_feed_is_not_cached() {
         now: SystemTime::now(),
         stderr_is_tty: true,
     };
-    let err = load_feed_with(false, &opts, &mut stderr, || {
+    let err = load_feed_with(false, SortOrder::Feed, &opts, &mut stderr, || {
         Ok("<html>not a feed</html>".to_string())
     })
     .unwrap_err();
@@ -277,7 +281,10 @@ fn unwritable_cache_warns_but_returns_rows() {
         now: SystemTime::now(),
         stderr_is_tty: false,
     };
-    let rows = load_feed_with(false, &opts, &mut stderr, || Ok(SAMPLE_HTML.to_string())).unwrap();
+    let rows = load_feed_with(false, SortOrder::Feed, &opts, &mut stderr, || {
+        Ok(SAMPLE_HTML.to_string())
+    })
+    .unwrap();
     assert_eq!(rows.len(), 2);
     let msg = String::from_utf8(stderr).unwrap();
     assert!(msg.starts_with("Could not cache feed: "));
@@ -386,4 +393,95 @@ fn cli_handles_output_files_and_errors() {
         .unwrap();
     assert_eq!(fail.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&fail.stderr).starts_with("vicemergency: "));
+}
+
+const SORT_HTML: &str = r#"<table>
+  <thead>
+    <tr><th>Type</th><th>Status</th><th>Location</th><th>Last Updated</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Middle A</td><td>Going</td><td>Loc 1</td><td>12:00<span class="lastUpdated hidden">2000</span></td></tr>
+    <tr><td>No Time</td><td>Going</td><td>Loc 2</td><td>unknown</td></tr>
+    <tr><td>Newest</td><td>Going</td><td>Loc 3</td><td>13:00<span class="lastUpdated hidden">3000</span></td></tr>
+    <tr><td>Middle B</td><td>Going</td><td>Loc 4</td><td>12:00<span class="lastUpdated hidden">2000</span></td></tr>
+    <tr><td>Oldest</td><td>Going</td><td>Loc 5</td><td>11:00<span class="lastUpdated hidden">1000</span></td></tr>
+  </tbody>
+</table>"#;
+
+#[test]
+fn parse_sorted_orders_by_time_and_handles_missing_timestamps() {
+    let types = |order| -> Vec<String> {
+        parse_sorted(SORT_HTML, false, order)
+            .unwrap()
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect()
+    };
+
+    assert_eq!(
+        types(SortOrder::Feed),
+        vec!["Middle A", "No Time", "Newest", "Middle B", "Oldest"]
+    );
+    assert_eq!(
+        types(SortOrder::FeedReversed),
+        vec!["Oldest", "Middle B", "Newest", "No Time", "Middle A"]
+    );
+    assert_eq!(
+        types(SortOrder::NewestFirst),
+        vec!["Newest", "Middle A", "Middle B", "Oldest", "No Time"]
+    );
+    assert_eq!(
+        types(SortOrder::OldestFirst),
+        vec!["Oldest", "Middle A", "Middle B", "Newest", "No Time"]
+    );
+}
+
+#[test]
+fn cli_sort_time_and_reverse_flags() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_vicemergency");
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir
+        .path()
+        .join("cache")
+        .join("vicemergency")
+        .join("feed.html");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(&cache, SORT_HTML).unwrap();
+
+    let run_types = |args: &[&str]| -> Vec<String> {
+        let out = Command::new(bin)
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .args(["-f", "json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        rows.into_iter()
+            .map(|r| r["type"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    assert_eq!(
+        run_types(&[]),
+        vec!["Middle A", "No Time", "Newest", "Middle B", "Oldest"]
+    );
+    assert_eq!(
+        run_types(&["-r"]),
+        vec!["Oldest", "Middle B", "Newest", "No Time", "Middle A"]
+    );
+    assert_eq!(
+        run_types(&["-t"]),
+        vec!["Newest", "Middle A", "Middle B", "Oldest", "No Time"]
+    );
+    assert_eq!(
+        run_types(&["--sort-time", "--reverse"]),
+        vec!["Oldest", "Middle A", "Middle B", "Newest", "No Time"]
+    );
+    assert_eq!(
+        run_types(&["-tr"]),
+        vec!["Oldest", "Middle A", "Middle B", "Newest", "No Time"]
+    );
 }

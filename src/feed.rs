@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -137,7 +138,35 @@ fn visible_cell_text(cell: ElementRef<'_>, hidden: &Selector) -> String {
         .join(" ")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    #[default]
+    Feed,
+    FeedReversed,
+    NewestFirst,
+    OldestFirst,
+}
+
+impl SortOrder {
+    pub fn from_flags(sort_time: bool, reverse: bool) -> Self {
+        match (sort_time, reverse) {
+            (false, false) => Self::Feed,
+            (false, true) => Self::FeedReversed,
+            (true, false) => Self::NewestFirst,
+            (true, true) => Self::OldestFirst,
+        }
+    }
+}
+
 pub fn parse(html: &str, details: bool) -> Result<Vec<Vec<String>>, FeedError> {
+    parse_sorted(html, details, SortOrder::Feed)
+}
+
+pub fn parse_sorted(
+    html: &str,
+    details: bool,
+    sort: SortOrder,
+) -> Result<Vec<Vec<String>>, FeedError> {
     let sels = selectors();
     let doc = Html::parse_document(html);
     let tables: Vec<_> = doc.select(&sels.table).collect();
@@ -146,7 +175,7 @@ pub fn parse(html: &str, details: bool) -> Result<Vec<Vec<String>>, FeedError> {
     }
 
     let base_url = Url::parse(URL).expect("valid feed URL");
-    let mut rows = Vec::new();
+    let mut entries: Vec<(Vec<String>, Option<i64>)> = Vec::new();
 
     for table in tables {
         let headers: Vec<String> = table.select(&sels.thead_th).map(text_stripped).collect();
@@ -165,6 +194,7 @@ pub fn parse(html: &str, details: bool) -> Result<Vec<Vec<String>>, FeedError> {
                 .next()
                 .map(text_stripped)
                 .unwrap_or_default();
+            let updated_ms = stamp.parse::<i64>().ok();
             let link = tr
                 .select(&sels.link)
                 .next()
@@ -185,11 +215,28 @@ pub fn parse(html: &str, details: bool) -> Result<Vec<Vec<String>>, FeedError> {
                 values.push(stamp);
                 values.push(link);
             }
-            rows.push(values);
+            entries.push((values, updated_ms));
         }
     }
 
-    Ok(rows)
+    match sort {
+        SortOrder::Feed => {}
+        SortOrder::FeedReversed => entries.reverse(),
+        SortOrder::NewestFirst => entries.sort_by(|(_, a), (_, b)| match (a, b) {
+            (Some(a), Some(b)) => b.cmp(a),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }),
+        SortOrder::OldestFirst => entries.sort_by(|(_, a), (_, b)| match (a, b) {
+            (Some(a), Some(b)) => a.cmp(b),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }),
+    }
+
+    Ok(entries.into_iter().map(|(values, _)| values).collect())
 }
 
 pub fn default_cache_path() -> Option<PathBuf> {
@@ -226,6 +273,7 @@ pub struct CacheOptions<'a> {
 
 pub fn load_feed_with<F, W>(
     details: bool,
+    sort: SortOrder,
     opts: &CacheOptions<'_>,
     stderr: &mut W,
     fetch_fn: F,
@@ -235,7 +283,7 @@ where
     W: Write,
 {
     if opts.minutes == 0 {
-        return parse(&fetch_fn()?, details);
+        return parse_sorted(&fetch_fn()?, details, sort);
     }
 
     if !opts.refresh
@@ -248,7 +296,7 @@ where
     {
         let mut cached = String::new();
         if file.read_to_string(&mut cached).is_ok()
-            && let Ok(rows) = parse(&cached, details)
+            && let Ok(rows) = parse_sorted(&cached, details, sort)
         {
             if opts.stderr_is_tty {
                 let _ = writeln!(
@@ -262,7 +310,7 @@ where
     }
 
     let html = fetch_fn()?;
-    let rows = parse(&html, details)?;
+    let rows = parse_sorted(&html, details, sort)?;
     match opts.cache_path {
         Some(cache) => {
             if let Err(err) = write_cache_atomic(cache, &html) {
@@ -281,6 +329,7 @@ where
 
 pub fn load_feed(
     details: bool,
+    sort: SortOrder,
     minutes: u64,
     refresh: bool,
 ) -> Result<Vec<Vec<String>>, FeedError> {
@@ -293,5 +342,5 @@ pub fn load_feed(
         now: SystemTime::now(),
         stderr_is_tty: stderr.is_terminal(),
     };
-    load_feed_with(details, &opts, &mut stderr, fetch)
+    load_feed_with(details, sort, &opts, &mut stderr, fetch)
 }

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use clap::{Parser, ValueEnum};
 
 use vicemergency::display::display;
-use vicemergency::feed::{DETAIL_FIELDS, FIELDS, load_feed};
+use vicemergency::feed::{DETAIL_FIELDS, FIELDS, SortOrder, load_feed};
 use vicemergency::render::{Format, render};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -92,6 +92,14 @@ struct Cli {
     /// Fetch now and update the cache
     #[arg(long)]
     refresh: bool,
+
+    /// Sort entries by update time (newest first)
+    #[arg(short = 't', long = "sort-time")]
+    sort_time: bool,
+
+    /// Reverse entry order (oldest first with --sort-time)
+    #[arg(short = 'r', long = "reverse")]
+    reverse: bool,
 }
 
 fn resolve_format(cli: &Cli) -> Format {
@@ -117,7 +125,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         fields.extend_from_slice(&DETAIL_FIELDS);
     }
 
-    let rows = load_feed(cli.details, cli.cache_minutes, cli.refresh)?;
+    let sort = SortOrder::from_flags(cli.sort_time, cli.reverse);
+    let rows = load_feed(cli.details, sort, cli.cache_minutes, cli.refresh)?;
 
     if fmt == Format::Txt && cli.output.is_none() && io::stdout().is_terminal() && !cli.plain {
         if let Err(err) = display(&fields, &rows)
