@@ -2,16 +2,21 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind};
 
 use vicemergency::display::display;
-use vicemergency::feed::{DETAIL_FIELDS, FIELDS, SortOrder, load_feed};
+use vicemergency::feed::{
+    CacheOptions, DETAIL_FIELDS, FIELDS, SortOrder, default_cache_path, fetch, load_feed_with,
+};
 use vicemergency::render::{Format, render};
 
 mod area;
 mod interactive;
+mod spinner;
 use area::Area;
+use spinner::Spinner;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum FormatArg {
@@ -149,12 +154,20 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|err| Cli::command().error(ErrorKind::ValueValidation, err).exit())
     });
     let sort = SortOrder::from_flags(cli.sort_time, cli.reverse);
-    let mut rows = load_feed(
-        cli.details,
-        sort,
-        cli.cache_minutes.unwrap_or(10),
-        cli.refresh,
-    )?;
+    let cache = default_cache_path();
+    let mut stderr = io::stderr();
+    let stderr_is_tty = stderr.is_terminal();
+    let opts = CacheOptions {
+        cache_path: cache.as_deref(),
+        minutes: cli.cache_minutes.unwrap_or(10),
+        refresh: cli.refresh,
+        now: SystemTime::now(),
+        stderr_is_tty,
+    };
+    let mut rows = load_feed_with(cli.details, sort, &opts, &mut stderr, || {
+        let _spinner = Spinner::start(stderr_is_tty, "Fetching VicEmergency feed...");
+        fetch()
+    })?;
     if let Some(area) = area {
         let alert = area.filter(&mut rows);
         let _ = writeln!(io::stderr(), "{alert}");
